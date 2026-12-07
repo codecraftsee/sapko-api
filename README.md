@@ -28,6 +28,26 @@ Open http://localhost:8001/docs
 
 Default admin: `admin@sapko.rs` / `ChangeMe123!`
 
+## Production (Hetzner)
+
+One server runs `docker-compose.prod.yml`: the API, Postgres, and Caddy, which gets the TLS certificate for `API_DOMAIN`. Only Caddy publishes ports (80 and 443).
+
+1. Point an A record for `api.sapko.rs` at the server, and allow ports 22, 80 and 443 in its firewall.
+2. On the server, with Docker installed:
+
+   ```bash
+   git clone https://github.com/codecraftsee/sapko-api.git /opt/sapko-api
+   cd /opt/sapko-api
+   cp .env.production.example .env   # fill in every empty value
+   docker compose -f docker-compose.prod.yml up -d --build
+   ```
+
+3. Check `https://api.sapko.rs/health`, then log in as the seeded admin and **change its password at once**: the default is public in this README.
+
+To update: `git pull && docker compose -f docker-compose.prod.yml up -d --build`.
+
+Tables are created on startup (`create_all`), which adds new tables but does not alter existing ones. A change to an existing column needs a manual migration.
+
 ## Features (MVP)
 
 1. **Adoption listings** — dogs & cats available for adoption
