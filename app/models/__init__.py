@@ -5,6 +5,7 @@ from app.models.donor import DonorRegistration, BloodGroup
 from app.models.urgent import UrgentRequest, UrgentType, UrgentStatus
 from app.models.photo import PetPhoto, UrgentRequestPhoto
 from app.models.message import Message
+from app.models.match import MatchSuggestion, MatchStatus
 
 __all__ = [
     "User", "UserRole",
@@ -14,4 +15,5 @@ __all__ = [
     "UrgentRequest", "UrgentType", "UrgentStatus",
     "PetPhoto", "UrgentRequestPhoto",
     "Message",
+    "MatchSuggestion", "MatchStatus",
 ]

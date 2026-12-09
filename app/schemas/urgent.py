@@ -21,6 +21,8 @@ class UrgentRequestCreate(BaseModel):
     title: str
     description: str
     city: str
+    lat: Optional[float] = None
+    lng: Optional[float] = None
     deadline: Optional[datetime] = None
     contact_phone: Optional[str] = None
     extra_data: Optional[dict[str, Any]] = None
@@ -30,6 +32,8 @@ class UrgentRequestUpdate(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     city: Optional[str] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
     deadline: Optional[datetime] = None
     status: Optional[UrgentStatus] = None
     contact_phone: Optional[str] = None
@@ -44,6 +48,8 @@ class UrgentRequestResponse(BaseModel):
     title: str
     description: str
     city: str
+    lat: Optional[float] = None
+    lng: Optional[float] = None
     deadline: Optional[datetime] = None
     status: UrgentStatus
     contact_phone: Optional[str] = None
