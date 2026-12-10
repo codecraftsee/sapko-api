@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+from math import cos, radians
 from typing import Annotated, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status
 from sqlalchemy.orm import Session
@@ -6,9 +8,11 @@ from app.models.user import User
 from app.models.pet import Species
 from app.models.urgent import UrgentRequest, UrgentType, UrgentStatus
 from app.models.photo import UrgentRequestPhoto
+from app.models.match import MatchSuggestion, MatchStatus
 from app.schemas.urgent import (
     UrgentRequestCreate, UrgentRequestUpdate, UrgentRequestResponse, UrgentRequestPhotoResponse,
 )
+from app.schemas.match import MatchSuggestionResponse
 from app.dependencies import get_current_user
 from app.services.storage import save_upload
 from app.services.matching import notify_donors_of_request
@@ -25,6 +29,10 @@ def list_urgent(
     species: Optional[Species] = None,
     city: Optional[str] = None,
     status_filter: Optional[UrgentStatus] = Query(None, alias="status"),
+    near_lat: Optional[float] = None,
+    near_lng: Optional[float] = None,
+    radius_m: Optional[int] = Query(None, ge=1, le=50000),
+    since_days: Optional[int] = Query(None, ge=1, le=365),
     limit: int = 50,
     offset: int = 0,
 ):
@@ -39,10 +47,42 @@ def list_urgent(
         q = q.filter(UrgentRequest.status == status_filter)
     else:
         q = q.filter(UrgentRequest.status == UrgentStatus.OPEN)
-    items = q.order_by(UrgentRequest.created_at.desc()).offset(offset).limit(limit).all()
+
+    if since_days is not None:
+        cutoff = datetime.utcnow() - timedelta(days=since_days)
+        q = q.filter(UrgentRequest.created_at >= cutoff)
+
+    if near_lat is not None and near_lng is not None and radius_m is not None:
+        # Bounding-box prefilter (cheap, index-friendly), then in-Python Haversine.
+        # Works on SQLite + Postgres without extensions.
+        deg_lat = radius_m / 111_320.0
+        deg_lng = radius_m / (111_320.0 * max(cos(radians(near_lat)), 0.01))
+        q = q.filter(
+            UrgentRequest.lat.isnot(None),
+            UrgentRequest.lng.isnot(None),
+            UrgentRequest.lat >= near_lat - deg_lat,
+            UrgentRequest.lat <= near_lat + deg_lat,
+            UrgentRequest.lng >= near_lng - deg_lng,
+            UrgentRequest.lng <= near_lng + deg_lng,
+        )
+        rows = q.order_by(UrgentRequest.created_at.desc()).all()
+        items = [r for r in rows if _haversine_m(near_lat, near_lng, r.lat, r.lng) <= radius_m]
+        items = items[offset: offset + limit]
+    else:
+        items = q.order_by(UrgentRequest.created_at.desc()).offset(offset).limit(limit).all()
+
     for r in items:
         r.author = db.query(User).filter(User.id == r.author_id).first()
     return items
+
+
+def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    from math import asin, sin, sqrt
+    r_lat1, r_lat2 = radians(lat1), radians(lat2)
+    d_lat = radians(lat2 - lat1)
+    d_lng = radians(lng2 - lng1)
+    a = sin(d_lat / 2) ** 2 + cos(r_lat1) * cos(r_lat2) * sin(d_lng / 2) ** 2
+    return 2 * 6_371_000 * asin(sqrt(a))
 
 
 @router.post("", response_model=UrgentRequestResponse, status_code=status.HTTP_201_CREATED)
@@ -130,3 +170,179 @@ async def upload_urgent_photo(
     db.commit()
     db.refresh(photo)
     return photo
+
+
+# ===================== Lost ↔ Found matching =====================
+
+MATCH_RADIUS_M = 5000
+MATCH_WINDOW_DAYS = 14
+MATCH_TOP_N = 5
+
+
+def _match_score(distance_m: float, days_apart: float) -> float:
+    dist_score = max(0.0, 1.0 - distance_m / MATCH_RADIUS_M)
+    time_score = max(0.0, 1.0 - abs(days_apart) / MATCH_WINDOW_DAYS)
+    return 0.5 * dist_score + 0.5 * time_score
+
+
+def _attach_other(suggestion: MatchSuggestion, source_id: str, db: Session) -> MatchSuggestionResponse:
+    """Hydrate the suggestion with the 'other side' request (the one that's NOT source)."""
+    other_id = suggestion.found_id if suggestion.lost_id == source_id else suggestion.lost_id
+    other = db.query(UrgentRequest).filter(UrgentRequest.id == other_id).first()
+    if other:
+        other.author = db.query(User).filter(User.id == other.author_id).first()
+    payload = MatchSuggestionResponse.model_validate(suggestion)
+    payload.other = UrgentRequestResponse.model_validate(other) if other else None
+    return payload
+
+
+@router.get("/{request_id}/potential-matches", response_model=List[MatchSuggestionResponse])
+def potential_matches(request_id: str, db: Annotated[Session, Depends(get_db)]):
+    src = db.query(UrgentRequest).filter(UrgentRequest.id == request_id).first()
+    if not src:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
+
+    # Only lost/found participate in cross-matching; everything else returns empty.
+    if src.type == UrgentType.LOST_PET:
+        other_type = UrgentType.INJURED_STRAY
+    elif src.type == UrgentType.INJURED_STRAY:
+        other_type = UrgentType.LOST_PET
+    else:
+        return []
+
+    if src.lat is None or src.lng is None or src.species is None:
+        return []
+
+    # Bounding box prefilter for the haversine narrow-pass.
+    deg_lat = MATCH_RADIUS_M / 111_320.0
+    deg_lng = MATCH_RADIUS_M / (111_320.0 * max(cos(radians(src.lat)), 0.01))
+    cutoff_lo = src.created_at - timedelta(days=MATCH_WINDOW_DAYS)
+    cutoff_hi = src.created_at + timedelta(days=MATCH_WINDOW_DAYS)
+
+    candidates = (
+        db.query(UrgentRequest)
+        .filter(
+            UrgentRequest.type == other_type,
+            UrgentRequest.species == src.species,
+            UrgentRequest.status == UrgentStatus.OPEN,
+            UrgentRequest.lat.isnot(None),
+            UrgentRequest.lng.isnot(None),
+            UrgentRequest.lat >= src.lat - deg_lat,
+            UrgentRequest.lat <= src.lat + deg_lat,
+            UrgentRequest.lng >= src.lng - deg_lng,
+            UrgentRequest.lng <= src.lng + deg_lng,
+            UrgentRequest.created_at >= cutoff_lo,
+            UrgentRequest.created_at <= cutoff_hi,
+        )
+        .all()
+    )
+
+    # Exact haversine filter + scoring.
+    scored = []
+    for c in candidates:
+        d = _haversine_m(src.lat, src.lng, c.lat, c.lng)
+        if d > MATCH_RADIUS_M:
+            continue
+        days = (src.created_at - c.created_at).total_seconds() / 86400.0
+        scored.append((c, d, days, _match_score(d, days)))
+
+    scored.sort(key=lambda x: x[3], reverse=True)
+    scored = scored[:MATCH_TOP_N]
+
+    # Persist suggestions (dedupe by (lost_id, found_id)). Skip ones already resolved/rejected.
+    out: List[MatchSuggestion] = []
+    for c, _d, _days, score in scored:
+        lost_id = src.id if src.type == UrgentType.LOST_PET else c.id
+        found_id = c.id if src.type == UrgentType.LOST_PET else src.id
+        existing = (
+            db.query(MatchSuggestion)
+            .filter(MatchSuggestion.lost_id == lost_id, MatchSuggestion.found_id == found_id)
+            .first()
+        )
+        if existing:
+            if existing.status == MatchStatus.SUGGESTED:
+                out.append(existing)
+            # confirmed/rejected pairs are hidden from candidate list
+            continue
+        row = MatchSuggestion(lost_id=lost_id, found_id=found_id, score=score)
+        db.add(row)
+        db.flush()
+        out.append(row)
+    db.commit()
+
+    return [_attach_other(s, src.id, db) for s in out]
+
+
+@router.post("/matches/{suggestion_id}/confirm", response_model=MatchSuggestionResponse)
+def confirm_match(
+    suggestion_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    sug = db.query(MatchSuggestion).filter(MatchSuggestion.id == suggestion_id).first()
+    if not sug:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Predlog nije pronađen")
+    lost = db.query(UrgentRequest).filter(UrgentRequest.id == sug.lost_id).first()
+    found = db.query(UrgentRequest).filter(UrgentRequest.id == sug.found_id).first()
+    if not lost or not found:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
+    if (
+        current_user.id not in (lost.author_id, found.author_id)
+        and current_user.role.value != "admin"
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
+
+    lost.status = UrgentStatus.RESOLVED
+    found.status = UrgentStatus.RESOLVED
+    sug.status = MatchStatus.CONFIRMED
+    sug.confirmed_by_user_id = current_user.id
+    sug.confirmed_at = datetime.utcnow()
+
+    # Auto-dismiss any other open suggestions touching either side of this pair.
+    stale = (
+        db.query(MatchSuggestion)
+        .filter(
+            MatchSuggestion.id != sug.id,
+            MatchSuggestion.status == MatchStatus.SUGGESTED,
+            (
+                (MatchSuggestion.lost_id == lost.id) | (MatchSuggestion.lost_id == found.id) |
+                (MatchSuggestion.found_id == lost.id) | (MatchSuggestion.found_id == found.id)
+            ),
+        )
+        .all()
+    )
+    for s in stale:
+        s.status = MatchStatus.REJECTED
+
+    db.commit()
+    db.refresh(sug)
+    # "Other" is relative to the caller's own report (the lost one if they wrote both, or are admin).
+    source_id = found.id if current_user.id == found.author_id and current_user.id != lost.author_id else lost.id
+    return _attach_other(sug, source_id, db)
+
+
+@router.post("/matches/{suggestion_id}/reject", response_model=MatchSuggestionResponse)
+def reject_match(
+    suggestion_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    sug = db.query(MatchSuggestion).filter(MatchSuggestion.id == suggestion_id).first()
+    if not sug:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Predlog nije pronađen")
+    lost = db.query(UrgentRequest).filter(UrgentRequest.id == sug.lost_id).first()
+    found = db.query(UrgentRequest).filter(UrgentRequest.id == sug.found_id).first()
+    if not lost or not found:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
+    if (
+        current_user.id not in (lost.author_id, found.author_id)
+        and current_user.role.value != "admin"
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
+
+    sug.status = MatchStatus.REJECTED
+    db.commit()
+    db.refresh(sug)
+    # "Other" is relative to the caller's own report (the lost one if they wrote both, or are admin).
+    source_id = found.id if current_user.id == found.author_id and current_user.id != lost.author_id else lost.id
+    return _attach_other(sug, source_id, db)

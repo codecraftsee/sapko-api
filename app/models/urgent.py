@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from enum import Enum as PyEnum
-from sqlalchemy import Column, String, DateTime, Enum, ForeignKey, Text, JSON
+from sqlalchemy import Column, String, DateTime, Enum, ForeignKey, Text, JSON, Float
 from sqlalchemy.orm import relationship
 from app.database import Base
 from app.models.pet import Species
@@ -32,6 +32,8 @@ class UrgentRequest(Base):
     title = Column(String(200), nullable=False)
     description = Column(Text, nullable=False)
     city = Column(String(100), nullable=False, index=True)
+    lat = Column(Float, nullable=True)
+    lng = Column(Float, nullable=True)
     deadline = Column(DateTime, nullable=True)
     status = Column(Enum(UrgentStatus), nullable=False, default=UrgentStatus.OPEN, index=True)
     contact_phone = Column(String(50), nullable=True)

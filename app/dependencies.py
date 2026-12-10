@@ -15,7 +15,7 @@ def get_current_user(
 ) -> User:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
+        detail="Niste prijavljeni ili je sesija istekla",
         headers={"WWW-Authenticate": "Bearer"},
     )
     if not token:
@@ -33,7 +33,7 @@ def get_current_user(
     if user is None:
         raise credentials_exception
     if not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is disabled")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nalog je deaktiviran")
 
     return user
 
@@ -59,7 +59,7 @@ def get_current_user_optional(
 def require_roles(*roles: UserRole):
     def role_checker(current_user: Annotated[User, Depends(get_current_user)]) -> User:
         if current_user.role not in roles:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions")
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nemate dozvolu za ovu radnju")
         return current_user
     return role_checker
 
