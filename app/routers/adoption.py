@@ -1,5 +1,6 @@
 from typing import Annotated, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.user import User
@@ -23,8 +24,11 @@ def list_adoptions(
     query = db.query(AdoptionListing).join(Pet, AdoptionListing.pet_id == Pet.id)
     if species:
         query = query.filter(Pet.species == species)
+    city = (city or "").strip()
     if city:
-        query = query.filter(AdoptionListing.city == city)
+        # Lower both sides in the database so the comparison is consistent: Unicode-aware on
+        # PostgreSQL ("ČAČAK" finds "Čačak"); SQLite only lowers ASCII but still matches exact input.
+        query = query.filter(func.lower(AdoptionListing.city) == func.lower(city))
     if status_filter:
         query = query.filter(AdoptionListing.status == status_filter)
     else:

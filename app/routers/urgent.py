@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from math import cos, radians
 from typing import Annotated, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.user import User
@@ -41,8 +42,10 @@ def list_urgent(
         q = q.filter(UrgentRequest.type == type_filter)
     if species:
         q = q.filter(UrgentRequest.species == species)
+    city = (city or "").strip()
     if city:
-        q = q.filter(UrgentRequest.city == city)
+        # See list_adoptions: lowered on both sides in the database.
+        q = q.filter(func.lower(UrgentRequest.city) == func.lower(city))
     if status_filter:
         q = q.filter(UrgentRequest.status == status_filter)
     else:

@@ -24,3 +24,40 @@ def test_create_adoption_flow(client, auth_headers):
     r4 = client.get(f"/api/adoption?species=cat")
     assert r4.status_code == 200
     assert listing_id not in [l["id"] for l in r4.json()]
+
+
+def test_city_filter_ignores_case_and_spaces(client, auth_headers):
+    pet = client.post("/api/pets", headers=auth_headers, json={
+        "species": "cat", "name": "Mia", "description": "Mirna mačka.",
+    }).json()
+    listing = client.post("/api/adoption", headers=auth_headers, json={
+        "pet_id": pet["id"], "city": "Novi Sad",
+    }).json()
+
+    for query in ("novi sad", "NOVI SAD", "  Novi Sad "):
+        ids = [l["id"] for l in client.get("/api/adoption", params={"city": query}).json()]
+        assert listing["id"] in ids, query
+    assert client.get("/api/adoption", params={"city": "Beograd"}).json() == []
+
+
+def test_city_filter_keeps_exact_match_for_serbian_letters(client, auth_headers):
+    # SQLite lowers only ASCII; exact input must still match (PostgreSQL also ignores case here).
+    pet = client.post("/api/pets", headers=auth_headers, json={
+        "species": "dog", "name": "Žuća", "description": "Vesela kuca.",
+    }).json()
+    listing = client.post("/api/adoption", headers=auth_headers, json={
+        "pet_id": pet["id"], "city": "Čačak",
+    }).json()
+    ids = [l["id"] for l in client.get("/api/adoption", params={"city": "Čačak"}).json()]
+    assert listing["id"] in ids
+
+
+def test_blank_city_filter_is_ignored(client, auth_headers):
+    pet = client.post("/api/pets", headers=auth_headers, json={
+        "species": "dog", "name": "Reks", "description": "Dobar pas.",
+    }).json()
+    listing = client.post("/api/adoption", headers=auth_headers, json={
+        "pet_id": pet["id"], "city": "Beograd",
+    }).json()
+    ids = [l["id"] for l in client.get("/api/adoption", params={"city": "   "}).json()]
+    assert listing["id"] in ids
