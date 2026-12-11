@@ -28,10 +28,10 @@ venv/Scripts/uvicorn.exe app.main:app --reload --port 8001
 - `POST /api/auth/register` — self-register (role `user`)
 - `POST /api/auth/login` · `POST /api/auth/refresh` · `PUT /api/auth/change-password` · `GET /api/auth/me`
 - `GET|PUT /api/users/me`
-- `GET|POST /api/pets`, `GET|PUT|DELETE /api/pets/{id}`, `POST /api/pets/{id}/photos`
-- `GET|POST /api/adoption`, `GET|PUT|DELETE /api/adoption/{id}`
+- `GET|POST /api/pets`, `GET|PUT|DELETE /api/pets/{id}`, `POST /api/pets/{id}/photos`, `DELETE /api/pets/{id}/photos/{photo_id}`, `POST /api/pets/{id}/photos/{photo_id}/cover`
+- `GET|POST /api/adoption`, `GET /api/adoption/mine`, `GET|PUT|DELETE /api/adoption/{id}`
 - `GET|POST /api/donors`, `GET /api/donors/mine`, `PUT|DELETE /api/donors/{id}`
-- `GET|POST /api/urgent`, `GET|PUT|DELETE /api/urgent/{id}`, `POST /api/urgent/{id}/photos`
+- `GET|POST /api/urgent`, `GET /api/urgent/mine`, `GET|PUT|DELETE /api/urgent/{id}`, `POST /api/urgent/{id}/photos`, `DELETE /api/urgent/{id}/photos/{photo_id}`, `POST /api/urgent/{id}/photos/{photo_id}/cover`
 - `GET|POST /api/messages`, `GET /api/messages/inbox`, `/sent`, `PUT /api/messages/{id}/read`
 - `GET /api/admin/users`, `PUT /api/admin/users/{id}/verify|role`, `PUT /api/admin/urgent|adoption/{id}/close`
 
@@ -41,9 +41,13 @@ venv/Scripts/uvicorn.exe app.main:app --reload --port 8001
 - `app/database.py` — SQLAlchemy engine/session (SQLite or PostgreSQL)
 - `app/dependencies.py` — auth deps (`get_current_user`, `require_admin`, `require_admin_or_vet`)
 - `app/services/auth.py` — JWT + bcrypt helpers
-- `app/services/storage.py` — image upload (JPEG/PNG/WebP, max 8MB)
+- `app/services/storage.py` — image upload (JPEG/PNG/WebP in, max 8MB) → re-encoded WebP ≤1600px, metadata stripped; max 6 photos per pet/urgent request
 - `app/services/email.py` — SMTP sender (stubs to log if unconfigured)
 - `app/services/matching.py` — blood-donor matching + notification
+
+## Public Data Privacy
+- Public GETs (adoption list/detail, urgent list/detail, potential-matches `other`) null out `owner`/`author` `phone`+`email` and urgent `contact_phone` for anonymous callers (`get_current_user_optional`)
+- Urgent `lat`/`lng` are rounded to 3 decimals in public GETs; the DB and matching use exact values. Own-data responses (create/update/`mine`) are exact
 
 ## Blood Matching Rules
 - Dogs: DEA 1.1- is universal donor; DEA 1.1+ recipient accepts + and -

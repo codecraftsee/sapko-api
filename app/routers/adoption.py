@@ -7,19 +7,35 @@ from app.models.user import User
 from app.models.pet import Pet, Species
 from app.models.adoption import AdoptionListing, AdoptionStatus
 from app.schemas.adoption import AdoptionListingCreate, AdoptionListingUpdate, AdoptionListingResponse
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, get_current_user_optional
 
 router = APIRouter(prefix="/api/adoption", tags=["adoption"])
+
+
+def _hydrate(listing: AdoptionListing, db: Session) -> AdoptionListing:
+    pet = db.query(Pet).filter(Pet.id == listing.pet_id).first()
+    listing.pet = pet
+    listing.owner = db.query(User).filter(User.id == pet.owner_id).first() if pet else None
+    return listing
+
+
+def _public_view(listing: AdoptionListing, viewer: Optional[User]) -> AdoptionListingResponse:
+    """Owner phone/email are shown only to logged-in viewers."""
+    out = AdoptionListingResponse.model_validate(listing)
+    if viewer is None and out.owner is not None:
+        out.owner = out.owner.without_contact()
+    return out
 
 
 @router.get("", response_model=List[AdoptionListingResponse])
 def list_adoptions(
     db: Annotated[Session, Depends(get_db)],
+    viewer: Annotated[Optional[User], Depends(get_current_user_optional)],
     species: Optional[Species] = None,
     city: Optional[str] = None,
     status_filter: Optional[AdoptionStatus] = Query(None, alias="status"),
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
 ):
     query = db.query(AdoptionListing).join(Pet, AdoptionListing.pet_id == Pet.id)
     if species:
@@ -34,14 +50,23 @@ def list_adoptions(
     else:
         query = query.filter(AdoptionListing.status == AdoptionStatus.OPEN)
     listings = query.order_by(AdoptionListing.created_at.desc()).offset(offset).limit(limit).all()
-    # Eager load pet + owner for response
-    result = []
-    for l in listings:
-        pet = db.query(Pet).filter(Pet.id == l.pet_id).first()
-        l.pet = pet
-        l.owner = db.query(User).filter(User.id == pet.owner_id).first() if pet else None
-        result.append(l)
-    return result
+    return [_public_view(_hydrate(l, db), viewer) for l in listings]
+
+
+@router.get("/mine", response_model=List[AdoptionListingResponse])
+def list_my_adoptions(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """The caller's own listings in any status, newest first."""
+    listings = (
+        db.query(AdoptionListing)
+        .join(Pet, AdoptionListing.pet_id == Pet.id)
+        .filter(Pet.owner_id == current_user.id)
+        .order_by(AdoptionListing.created_at.desc())
+        .all()
+    )
+    return [_hydrate(l, db) for l in listings]
 
 
 @router.post("", response_model=AdoptionListingResponse, status_code=status.HTTP_201_CREATED)
@@ -66,14 +91,15 @@ def create_adoption(
 
 
 @router.get("/{listing_id}", response_model=AdoptionListingResponse)
-def get_adoption(listing_id: str, db: Annotated[Session, Depends(get_db)]):
+def get_adoption(
+    listing_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    viewer: Annotated[Optional[User], Depends(get_current_user_optional)],
+):
     listing = db.query(AdoptionListing).filter(AdoptionListing.id == listing_id).first()
     if not listing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Oglas nije pronađen")
-    pet = db.query(Pet).filter(Pet.id == listing.pet_id).first()
-    listing.pet = pet
-    listing.owner = db.query(User).filter(User.id == pet.owner_id).first() if pet else None
-    return listing
+    return _public_view(_hydrate(listing, db), viewer)
 
 
 @router.put("/{listing_id}", response_model=AdoptionListingResponse)

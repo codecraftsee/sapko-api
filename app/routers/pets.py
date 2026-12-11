@@ -7,7 +7,7 @@ from app.models.pet import Pet
 from app.models.photo import PetPhoto
 from app.schemas.pet import PetCreate, PetUpdate, PetResponse, PetPhotoResponse
 from app.dependencies import get_current_user
-from app.services.storage import save_upload
+from app.services.storage import save_upload, ensure_photo_capacity, reorder_photos
 
 router = APIRouter(prefix="/api/pets", tags=["pets"])
 
@@ -19,6 +19,15 @@ def _get_owned_pet(pet_id: str, user: User, db: Session) -> Pet:
     if pet.owner_id != user.id and user.role.value != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
     return pet
+
+
+def _ordered_photos(pet_id: str, db: Session) -> List[PetPhoto]:
+    return (
+        db.query(PetPhoto)
+        .filter(PetPhoto.pet_id == pet_id)
+        .order_by(PetPhoto.sort_order, PetPhoto.created_at)
+        .all()
+    )
 
 
 @router.get("", response_model=List[PetResponse])
@@ -84,8 +93,9 @@ async def upload_pet_photo(
     db: Session = Depends(get_db),
 ):
     pet = _get_owned_pet(pet_id, current_user, db)
-    url = await save_upload(file, subdir=f"pets/{pet.id}")
     next_order = db.query(PetPhoto).filter(PetPhoto.pet_id == pet.id).count()
+    ensure_photo_capacity(next_order)
+    url = await save_upload(file, subdir=f"pets/{pet.id}")
     photo = PetPhoto(pet_id=pet.id, url=url, sort_order=next_order)
     db.add(photo)
     db.commit()
@@ -105,4 +115,23 @@ def delete_pet_photo(
     if not photo:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografija nije pronađena")
     db.delete(photo)
+    db.flush()
+    reorder_photos(_ordered_photos(pet_id, db))
     db.commit()
+
+
+@router.post("/{pet_id}/photos/{photo_id}/cover", response_model=List[PetPhotoResponse])
+def set_pet_cover_photo(
+    pet_id: str,
+    photo_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    _get_owned_pet(pet_id, current_user, db)
+    photos = _ordered_photos(pet_id, db)
+    cover = next((p for p in photos if p.id == photo_id), None)
+    if cover is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografija nije pronađena")
+    ordered = reorder_photos(photos, first=cover)
+    db.commit()
+    return ordered

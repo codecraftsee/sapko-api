@@ -14,18 +14,53 @@ from app.schemas.urgent import (
     UrgentRequestCreate, UrgentRequestUpdate, UrgentRequestResponse, UrgentRequestPhotoResponse,
 )
 from app.schemas.match import MatchSuggestionResponse
-from app.dependencies import get_current_user
-from app.services.storage import save_upload
+from app.dependencies import get_current_user, get_current_user_optional
+from app.services.storage import save_upload, ensure_photo_capacity, reorder_photos
 from app.services.matching import notify_donors_of_request
 from app.config import get_settings
 
 router = APIRouter(prefix="/api/urgent", tags=["urgent"])
 settings = get_settings()
 
+COORD_DECIMALS = 3  # ~100 m; the DB keeps exact values for matching
+
+
+def _public_view(req: UrgentRequest, viewer: Optional[User]) -> UrgentRequestResponse:
+    """What other people see: approximate location; phone/email only for logged-in viewers."""
+    out = UrgentRequestResponse.model_validate(req)
+    if out.lat is not None:
+        out.lat = round(out.lat, COORD_DECIMALS)
+    if out.lng is not None:
+        out.lng = round(out.lng, COORD_DECIMALS)
+    if viewer is None:
+        out.contact_phone = None
+        if out.author is not None:
+            out.author = out.author.without_contact()
+    return out
+
+
+def _get_own_request(request_id: str, user: User, db: Session) -> UrgentRequest:
+    req = db.query(UrgentRequest).filter(UrgentRequest.id == request_id).first()
+    if not req:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
+    if req.author_id != user.id and user.role.value != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
+    return req
+
+
+def _ordered_photos(request_id: str, db: Session) -> List[UrgentRequestPhoto]:
+    return (
+        db.query(UrgentRequestPhoto)
+        .filter(UrgentRequestPhoto.request_id == request_id)
+        .order_by(UrgentRequestPhoto.sort_order, UrgentRequestPhoto.created_at)
+        .all()
+    )
+
 
 @router.get("", response_model=List[UrgentRequestResponse])
 def list_urgent(
     db: Annotated[Session, Depends(get_db)],
+    viewer: Annotated[Optional[User], Depends(get_current_user_optional)],
     type_filter: Optional[UrgentType] = Query(None, alias="type"),
     species: Optional[Species] = None,
     city: Optional[str] = None,
@@ -34,8 +69,8 @@ def list_urgent(
     near_lng: Optional[float] = None,
     radius_m: Optional[int] = Query(None, ge=1, le=50000),
     since_days: Optional[int] = Query(None, ge=1, le=365),
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
 ):
     q = db.query(UrgentRequest)
     if type_filter:
@@ -76,7 +111,7 @@ def list_urgent(
 
     for r in items:
         r.author = db.query(User).filter(User.id == r.author_id).first()
-    return items
+    return [_public_view(r, viewer) for r in items]
 
 
 def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -110,13 +145,34 @@ def create_urgent(
     return req
 
 
+@router.get("/mine", response_model=List[UrgentRequestResponse])
+def list_my_urgent(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """The caller's own requests in any status, newest first (exact data, it's their own)."""
+    items = (
+        db.query(UrgentRequest)
+        .filter(UrgentRequest.author_id == current_user.id)
+        .order_by(UrgentRequest.created_at.desc())
+        .all()
+    )
+    for r in items:
+        r.author = current_user
+    return items
+
+
 @router.get("/{request_id}", response_model=UrgentRequestResponse)
-def get_urgent(request_id: str, db: Annotated[Session, Depends(get_db)]):
+def get_urgent(
+    request_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    viewer: Annotated[Optional[User], Depends(get_current_user_optional)],
+):
     req = db.query(UrgentRequest).filter(UrgentRequest.id == request_id).first()
     if not req:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
     req.author = db.query(User).filter(User.id == req.author_id).first()
-    return req
+    return _public_view(req, viewer)
 
 
 @router.put("/{request_id}", response_model=UrgentRequestResponse)
@@ -160,19 +216,54 @@ async def upload_urgent_photo(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    req = db.query(UrgentRequest).filter(UrgentRequest.id == request_id).first()
-    if not req:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
-    if req.author_id != current_user.id and current_user.role.value != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
+    req = _get_own_request(request_id, current_user, db)
+    next_order = db.query(UrgentRequestPhoto).filter(UrgentRequestPhoto.request_id == req.id).count()
+    ensure_photo_capacity(next_order)
 
     url = await save_upload(file, subdir=f"urgent/{req.id}")
-    next_order = db.query(UrgentRequestPhoto).filter(UrgentRequestPhoto.request_id == req.id).count()
     photo = UrgentRequestPhoto(request_id=req.id, url=url, sort_order=next_order)
     db.add(photo)
     db.commit()
     db.refresh(photo)
     return photo
+
+
+@router.delete("/{request_id}/photos/{photo_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_urgent_photo(
+    request_id: str,
+    photo_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    _get_own_request(request_id, current_user, db)
+    photo = (
+        db.query(UrgentRequestPhoto)
+        .filter(UrgentRequestPhoto.id == photo_id, UrgentRequestPhoto.request_id == request_id)
+        .first()
+    )
+    if not photo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografija nije pronađena")
+    db.delete(photo)
+    db.flush()
+    reorder_photos(_ordered_photos(request_id, db))
+    db.commit()
+
+
+@router.post("/{request_id}/photos/{photo_id}/cover", response_model=List[UrgentRequestPhotoResponse])
+def set_urgent_cover_photo(
+    request_id: str,
+    photo_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    _get_own_request(request_id, current_user, db)
+    photos = _ordered_photos(request_id, db)
+    cover = next((p for p in photos if p.id == photo_id), None)
+    if cover is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografija nije pronađena")
+    ordered = reorder_photos(photos, first=cover)
+    db.commit()
+    return ordered
 
 
 # ===================== Lost ↔ Found matching =====================
@@ -188,19 +279,25 @@ def _match_score(distance_m: float, days_apart: float) -> float:
     return 0.5 * dist_score + 0.5 * time_score
 
 
-def _attach_other(suggestion: MatchSuggestion, source_id: str, db: Session) -> MatchSuggestionResponse:
+def _attach_other(
+    suggestion: MatchSuggestion, source_id: str, db: Session, viewer: Optional[User]
+) -> MatchSuggestionResponse:
     """Hydrate the suggestion with the 'other side' request (the one that's NOT source)."""
     other_id = suggestion.found_id if suggestion.lost_id == source_id else suggestion.lost_id
     other = db.query(UrgentRequest).filter(UrgentRequest.id == other_id).first()
     if other:
         other.author = db.query(User).filter(User.id == other.author_id).first()
     payload = MatchSuggestionResponse.model_validate(suggestion)
-    payload.other = UrgentRequestResponse.model_validate(other) if other else None
+    payload.other = _public_view(other, viewer) if other else None
     return payload
 
 
 @router.get("/{request_id}/potential-matches", response_model=List[MatchSuggestionResponse])
-def potential_matches(request_id: str, db: Annotated[Session, Depends(get_db)]):
+def potential_matches(
+    request_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    viewer: Annotated[Optional[User], Depends(get_current_user_optional)],
+):
     src = db.query(UrgentRequest).filter(UrgentRequest.id == request_id).first()
     if not src:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
@@ -273,7 +370,7 @@ def potential_matches(request_id: str, db: Annotated[Session, Depends(get_db)]):
         out.append(row)
     db.commit()
 
-    return [_attach_other(s, src.id, db) for s in out]
+    return [_attach_other(s, src.id, db, viewer) for s in out]
 
 
 @router.post("/matches/{suggestion_id}/confirm", response_model=MatchSuggestionResponse)
@@ -321,7 +418,7 @@ def confirm_match(
     db.refresh(sug)
     # "Other" is relative to the caller's own report (the lost one if they wrote both, or are admin).
     source_id = found.id if current_user.id == found.author_id and current_user.id != lost.author_id else lost.id
-    return _attach_other(sug, source_id, db)
+    return _attach_other(sug, source_id, db, current_user)
 
 
 @router.post("/matches/{suggestion_id}/reject", response_model=MatchSuggestionResponse)
@@ -348,4 +445,4 @@ def reject_match(
     db.refresh(sug)
     # "Other" is relative to the caller's own report (the lost one if they wrote both, or are admin).
     source_id = found.id if current_user.id == found.author_id and current_user.id != lost.author_id else lost.id
-    return _attach_other(sug, source_id, db)
+    return _attach_other(sug, source_id, db, current_user)
