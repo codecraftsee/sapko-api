@@ -93,6 +93,98 @@ def test_transparent_png_becomes_rgb_webp(client, owner, pet_id, upload_dir):
     assert img.getpixel((0, 0)) == (255, 255, 255)
 
 
+def _png(img: Image.Image, **save_args) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "PNG", **save_args)
+    return buf.getvalue()
+
+
+def _stored_image(client, owner, pet_id, upload_dir, data: bytes, content_type: str = "image/png") -> Image.Image:
+    r = _upload(client, owner, f"/api/pets/{pet_id}/photos", data, content_type)
+    assert r.status_code == 201, r.text
+    return Image.open(_stored(upload_dir, r.json()["url"]))
+
+
+def _close(actual, expected, tolerance: int = 4) -> bool:
+    return all(abs(a - e) <= tolerance for a, e in zip(actual, expected))
+
+
+def test_16_bit_png_keeps_its_tones(client, owner, pet_id, upload_dir):
+    data = _png(Image.new("I;16", (40, 30), 32768))  # mid grey, 16 bits per sample
+    assert Image.open(io.BytesIO(data)).mode.startswith("I")
+    img = _stored_image(client, owner, pet_id, upload_dir, data)
+    assert img.mode == "RGB"
+    assert _close(img.getpixel((0, 0)), (128, 128, 128))
+
+
+@pytest.mark.parametrize("mode,color", [("RGB", (10, 20, 30)), ("L", 7)])
+def test_transparency_key_is_flattened_onto_white(client, owner, pet_id, upload_dir, mode, color):
+    # No alpha channel, but a tRNS key makes this colour transparent.
+    data = _png(Image.new(mode, (40, 30), color), transparency=color)
+    img = _stored_image(client, owner, pet_id, upload_dir, data)
+    assert _close(img.getpixel((0, 0)), (255, 255, 255))
+
+
+def _icc_rgb_profile(primaries, gamma: float = 2.2) -> bytes:
+    """A minimal ICC v2 RGB matrix/TRC display profile (D50-adapted primaries)."""
+    import struct
+
+    def s15(v: float) -> bytes:
+        return struct.pack(">i", round(v * 65536))
+
+    def xyz(x: float, y: float, z: float) -> bytes:
+        return b"XYZ " + b"\0" * 4 + s15(x) + s15(y) + s15(z)
+
+    curve = b"curv" + b"\0" * 4 + struct.pack(">IH", 1, round(gamma * 256)) + b"\0" * 2
+    name = b"Test RGB\0"
+    desc = b"desc" + b"\0" * 4 + struct.pack(">I", len(name)) + name + b"\0" * 11 + b"\0" * 67
+    tags = [
+        (b"desc", desc), (b"wtpt", xyz(0.9642, 1.0, 0.8249)),
+        (b"rXYZ", xyz(*primaries[0])), (b"gXYZ", xyz(*primaries[1])), (b"bXYZ", xyz(*primaries[2])),
+        (b"rTRC", curve), (b"gTRC", curve), (b"bTRC", curve),
+    ]
+    offset = 128 + 4 + 12 * len(tags)
+    table, body = b"", b""
+    for sig, data in tags:
+        data += b"\0" * (-len(data) % 4)
+        table += sig + struct.pack(">II", offset + len(body), len(data))
+        body += data
+    size = offset + len(body)
+    header = (
+        struct.pack(">I", size) + b"\0" * 4 + bytes([2, 0x10, 0, 0]) + b"mntrRGB XYZ "
+        + b"\0" * 12 + b"acsp" + b"\0" * 24 + b"\0" * 4
+        + s15(0.9642) + s15(1.0) + s15(0.8249) + b"\0" * 48
+    )
+    assert len(header) == 128
+    return header + struct.pack(">I", len(tags)) + table + body
+
+
+DISPLAY_P3 = _icc_rgb_profile([(0.5151, 0.2412, -0.0011), (0.2920, 0.6922, 0.0419), (0.1571, 0.0666, 0.7841)])
+
+
+def test_wide_gamut_colours_are_converted_to_srgb(client, owner, pet_id, upload_dir):
+    from PIL import ImageCms
+
+    color = (60, 190, 70)
+    src = Image.new("RGB", (40, 30), color)
+    p3 = ImageCms.ImageCmsProfile(io.BytesIO(DISPLAY_P3))
+    expected = ImageCms.profileToProfile(src, p3, ImageCms.createProfile("sRGB")).getpixel((0, 0))
+    assert not _close(expected, color, tolerance=15)  # the conversion visibly changes this colour
+
+    buf = io.BytesIO()
+    src.save(buf, "JPEG", quality=95, icc_profile=DISPLAY_P3)
+    img = _stored_image(client, owner, pet_id, upload_dir, buf.getvalue(), "image/jpeg")
+    assert "icc_profile" not in img.info
+    assert _close(img.getpixel((20, 15)), expected, tolerance=5)
+
+
+def test_unusable_icc_profile_is_ignored(client, owner, pet_id, upload_dir):
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), (60, 190, 70)).save(buf, "JPEG", quality=95, icc_profile=b"not a profile")
+    img = _stored_image(client, owner, pet_id, upload_dir, buf.getvalue(), "image/jpeg")
+    assert _close(img.getpixel((20, 15)), (60, 190, 70), tolerance=5)
+
+
 @pytest.mark.parametrize("data", [b"definitely not an image", b"GIF89a" + b"\x00" * 64])
 def test_non_image_with_image_content_type_is_rejected(client, owner, pet_id, upload_dir, data):
     r = _upload(client, owner, f"/api/pets/{pet_id}/photos", data, "image/jpeg")
@@ -118,6 +210,88 @@ def test_at_most_six_photos(client, owner, pet_id, request_id, upload_dir, kind)
     assert r.status_code == 400
     assert r.json()["detail"] == "Najviše 6 fotografija"
     assert len(list(upload_dir.rglob("*.webp"))) == 6
+
+
+def _race(monkeypatch, kind: str, parent_id: str, extra: int):
+    """Make `extra` other uploads land while this upload's image is being processed."""
+    from app.database import SessionLocal
+    from app.models.photo import PetPhoto, UrgentRequestPhoto
+    from app.routers import pets, urgent
+
+    router = pets if kind == "pets" else urgent
+    real_save = router.save_upload
+
+    async def save_while_others_land(file, subdir):
+        url = await real_save(file, subdir)
+        with SessionLocal() as db:
+            for _ in range(extra):
+                n = db.query(PetPhoto if kind == "pets" else UrgentRequestPhoto).count()
+                if kind == "pets":
+                    db.add(PetPhoto(pet_id=parent_id, url=f"/uploads/other-{n}.webp", sort_order=n))
+                else:
+                    db.add(UrgentRequestPhoto(request_id=parent_id, url=f"/uploads/other-{n}.webp", sort_order=n))
+            db.commit()
+        return url
+
+    monkeypatch.setattr(router, "save_upload", save_while_others_land)
+
+
+@pytest.mark.parametrize("kind", ["pets", "urgent"])
+def test_cap_is_rechecked_after_processing(client, owner, pet_id, request_id, upload_dir, monkeypatch, kind):
+    parent = pet_id if kind == "pets" else request_id
+    url = f"/api/{kind}/{parent}/photos"
+    for _ in range(4):
+        assert _upload(client, owner, url, _jpeg()).status_code == 201
+
+    _race(monkeypatch, kind, parent, extra=2)  # 4 + 2 others = 6 by the time this one is saved
+    r = _upload(client, owner, url, _jpeg())
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Najviše 6 fotografija"
+    assert len(client.get(f"/api/{kind}/{parent}").json()["photos"]) == 6
+    assert len(list(upload_dir.rglob("*.webp"))) == 4  # the rejected upload's file is removed
+
+
+@pytest.mark.parametrize("kind", ["pets", "urgent"])
+def test_sort_order_follows_the_last_photo(client, owner, pet_id, request_id, upload_dir, monkeypatch, kind):
+    parent = pet_id if kind == "pets" else request_id
+    url = f"/api/{kind}/{parent}/photos"
+    assert _upload(client, owner, url, _jpeg()).status_code == 201
+
+    _race(monkeypatch, kind, parent, extra=1)  # takes sort_order 1 while this one is processed
+    r = _upload(client, owner, url, _jpeg())
+    assert r.status_code == 201, r.text
+    assert r.json()["sort_order"] == 2
+    orders = [p["sort_order"] for p in client.get(f"/api/{kind}/{parent}").json()["photos"]]
+    assert orders == [0, 1, 2]
+
+
+# ---------- stored files are removed ----------
+
+@pytest.mark.parametrize("kind", ["pets", "urgent"])
+def test_deleting_a_photo_removes_its_file(client, owner, pet_id, request_id, upload_dir, kind):
+    base = f"/api/{kind}/{pet_id if kind == 'pets' else request_id}"
+    kept, gone = (_upload(client, owner, f"{base}/photos", _jpeg()).json() for _ in range(2))
+    assert client.delete(f"{base}/photos/{gone['id']}", headers=owner).status_code == 204
+    assert not _stored(upload_dir, gone["url"]).exists()
+    assert _stored(upload_dir, kept["url"]).is_file()
+
+
+@pytest.mark.parametrize("kind", ["pets", "urgent"])
+def test_deleting_a_post_removes_its_files(client, owner, pet_id, request_id, upload_dir, kind):
+    base = f"/api/{kind}/{pet_id if kind == 'pets' else request_id}"
+    urls = [_upload(client, owner, f"{base}/photos", _jpeg()).json()["url"] for _ in range(2)]
+    assert all(_stored(upload_dir, u).is_file() for u in urls)
+    assert client.delete(base, headers=owner).status_code == 204
+    assert not any(upload_dir.rglob("*.webp"))
+
+
+def test_delete_stored_ignores_missing_and_foreign_paths(upload_dir):
+    from app.services.storage import delete_stored
+
+    outside = upload_dir.parent / "outside.txt"
+    outside.write_text("keep")
+    delete_stored(["/uploads/pets/missing.webp", "/uploads/../outside.txt", "https://example.com/x.webp"])
+    assert outside.read_text() == "keep"
 
 
 # ---------- delete + renumber, cover ----------

@@ -15,23 +15,53 @@ from app.schemas.urgent import (
 )
 from app.schemas.match import MatchSuggestionResponse
 from app.dependencies import get_current_user, get_current_user_optional
-from app.services.storage import save_upload, ensure_photo_capacity, reorder_photos
+from app.services.storage import save_upload, delete_stored, ensure_photo_capacity, reorder_photos
 from app.services.matching import notify_donors_of_request
 from app.config import get_settings
 
 router = APIRouter(prefix="/api/urgent", tags=["urgent"])
 settings = get_settings()
 
-COORD_DECIMALS = 3  # ~100 m; the DB keeps exact values for matching
+COORD_DECIMALS = 3  # ~100 m; the DB keeps exact values
+# Widen bounding boxes by this much so a box on exact values never drops a row whose
+# rounded position is inside the radius (rounding moves a point by at most half of this).
+COORD_SLACK_DEG = 10 ** -COORD_DECIMALS
+MIN_RADIUS_M = 500
+
+
+def _approx(value: float) -> float:
+    return round(value, COORD_DECIMALS)
+
+
+def _public_distance_m(lat: float, lng: float, req: UrgentRequest) -> float:
+    """Distance to the request's *public* (rounded) position.
+
+    Anything exposed to other people (radius filter, match list, score) must be derived from
+    the rounded position, or repeated queries could pin down the exact location.
+    """
+    return _haversine_m(lat, lng, _approx(req.lat), _approx(req.lng))
+
+
+def _bounding_box(lat: float, lng: float, radius_m: float):
+    deg_lat = radius_m / 111_320.0 + COORD_SLACK_DEG
+    deg_lng = radius_m / (111_320.0 * max(cos(radians(lat)), 0.01)) + COORD_SLACK_DEG
+    return (
+        UrgentRequest.lat.isnot(None),
+        UrgentRequest.lng.isnot(None),
+        UrgentRequest.lat >= lat - deg_lat,
+        UrgentRequest.lat <= lat + deg_lat,
+        UrgentRequest.lng >= lng - deg_lng,
+        UrgentRequest.lng <= lng + deg_lng,
+    )
 
 
 def _public_view(req: UrgentRequest, viewer: Optional[User]) -> UrgentRequestResponse:
     """What other people see: approximate location; phone/email only for logged-in viewers."""
     out = UrgentRequestResponse.model_validate(req)
     if out.lat is not None:
-        out.lat = round(out.lat, COORD_DECIMALS)
+        out.lat = _approx(out.lat)
     if out.lng is not None:
-        out.lng = round(out.lng, COORD_DECIMALS)
+        out.lng = _approx(out.lng)
     if viewer is None:
         out.contact_phone = None
         if out.author is not None:
@@ -46,6 +76,10 @@ def _get_own_request(request_id: str, user: User, db: Session) -> UrgentRequest:
     if req.author_id != user.id and user.role.value != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
     return req
+
+
+def _photo_count(request_id: str, db: Session) -> int:
+    return db.query(UrgentRequestPhoto).filter(UrgentRequestPhoto.request_id == request_id).count()
 
 
 def _ordered_photos(request_id: str, db: Session) -> List[UrgentRequestPhoto]:
@@ -67,7 +101,7 @@ def list_urgent(
     status_filter: Optional[UrgentStatus] = Query(None, alias="status"),
     near_lat: Optional[float] = None,
     near_lng: Optional[float] = None,
-    radius_m: Optional[int] = Query(None, ge=1, le=50000),
+    radius_m: Optional[int] = Query(None, ge=MIN_RADIUS_M, le=50000),
     since_days: Optional[int] = Query(None, ge=1, le=365),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -91,20 +125,11 @@ def list_urgent(
         q = q.filter(UrgentRequest.created_at >= cutoff)
 
     if near_lat is not None and near_lng is not None and radius_m is not None:
-        # Bounding-box prefilter (cheap, index-friendly), then in-Python Haversine.
-        # Works on SQLite + Postgres without extensions.
-        deg_lat = radius_m / 111_320.0
-        deg_lng = radius_m / (111_320.0 * max(cos(radians(near_lat)), 0.01))
-        q = q.filter(
-            UrgentRequest.lat.isnot(None),
-            UrgentRequest.lng.isnot(None),
-            UrgentRequest.lat >= near_lat - deg_lat,
-            UrgentRequest.lat <= near_lat + deg_lat,
-            UrgentRequest.lng >= near_lng - deg_lng,
-            UrgentRequest.lng <= near_lng + deg_lng,
-        )
+        # Bounding-box prefilter (cheap, index-friendly), then in-Python Haversine on the
+        # public (rounded) position. Works on SQLite + Postgres without extensions.
+        q = q.filter(*_bounding_box(near_lat, near_lng, radius_m))
         rows = q.order_by(UrgentRequest.created_at.desc()).all()
-        items = [r for r in rows if _haversine_m(near_lat, near_lng, r.lat, r.lng) <= radius_m]
+        items = [r for r in rows if _public_distance_m(near_lat, near_lng, r) <= radius_m]
         items = items[offset: offset + limit]
     else:
         items = q.order_by(UrgentRequest.created_at.desc()).offset(offset).limit(limit).all()
@@ -205,8 +230,10 @@ def delete_urgent(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Zahtev nije pronađen")
     if req.author_id != current_user.id and current_user.role.value != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
+    urls = [p.url for p in req.photos]
     db.delete(req)
     db.commit()
+    delete_stored(urls)
 
 
 @router.post("/{request_id}/photos", response_model=UrgentRequestPhotoResponse, status_code=status.HTTP_201_CREATED)
@@ -217,13 +244,26 @@ async def upload_urgent_photo(
     db: Session = Depends(get_db),
 ):
     req = _get_own_request(request_id, current_user, db)
-    next_order = db.query(UrgentRequestPhoto).filter(UrgentRequestPhoto.request_id == req.id).count()
-    ensure_photo_capacity(next_order)
+    ensure_photo_capacity(_photo_count(req.id, db))  # fail fast, before processing the image
 
     url = await save_upload(file, subdir=f"urgent/{req.id}")
-    photo = UrgentRequestPhoto(request_id=req.id, url=url, sort_order=next_order)
-    db.add(photo)
-    db.commit()
+    try:
+        # Other uploads to this request may have landed during the await: lock the request
+        # row (serializes uploads per request on Postgres; SQLite ignores it) and check again.
+        db.query(UrgentRequest).filter(UrgentRequest.id == req.id).with_for_update().one()
+        ensure_photo_capacity(_photo_count(req.id, db))
+        last = (
+            db.query(func.max(UrgentRequestPhoto.sort_order))
+            .filter(UrgentRequestPhoto.request_id == req.id)
+            .scalar()
+        )
+        photo = UrgentRequestPhoto(request_id=req.id, url=url, sort_order=0 if last is None else last + 1)
+        db.add(photo)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        delete_stored([url])
+        raise
     db.refresh(photo)
     return photo
 
@@ -243,10 +283,12 @@ def delete_urgent_photo(
     )
     if not photo:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografija nije pronađena")
+    url = photo.url
     db.delete(photo)
     db.flush()
     reorder_photos(_ordered_photos(request_id, db))
     db.commit()
+    delete_stored([url])
 
 
 @router.post("/{request_id}/photos/{photo_id}/cover", response_model=List[UrgentRequestPhotoResponse])
@@ -314,8 +356,6 @@ def potential_matches(
         return []
 
     # Bounding box prefilter for the haversine narrow-pass.
-    deg_lat = MATCH_RADIUS_M / 111_320.0
-    deg_lng = MATCH_RADIUS_M / (111_320.0 * max(cos(radians(src.lat)), 0.01))
     cutoff_lo = src.created_at - timedelta(days=MATCH_WINDOW_DAYS)
     cutoff_hi = src.created_at + timedelta(days=MATCH_WINDOW_DAYS)
 
@@ -325,26 +365,22 @@ def potential_matches(
             UrgentRequest.type == other_type,
             UrgentRequest.species == src.species,
             UrgentRequest.status == UrgentStatus.OPEN,
-            UrgentRequest.lat.isnot(None),
-            UrgentRequest.lng.isnot(None),
-            UrgentRequest.lat >= src.lat - deg_lat,
-            UrgentRequest.lat <= src.lat + deg_lat,
-            UrgentRequest.lng >= src.lng - deg_lng,
-            UrgentRequest.lng <= src.lng + deg_lng,
+            *_bounding_box(src.lat, src.lng, MATCH_RADIUS_M),
             UrgentRequest.created_at >= cutoff_lo,
             UrgentRequest.created_at <= cutoff_hi,
         )
         .all()
     )
 
-    # Exact haversine filter + scoring.
+    # Anyone can file a report at a chosen spot and read these scores, so the distance
+    # (and with it the score) uses the candidate's public, rounded position only.
     scored = []
     for c in candidates:
-        d = _haversine_m(src.lat, src.lng, c.lat, c.lng)
+        d = _public_distance_m(src.lat, src.lng, c)
         if d > MATCH_RADIUS_M:
             continue
         days = (src.created_at - c.created_at).total_seconds() / 86400.0
-        scored.append((c, d, days, _match_score(d, days)))
+        scored.append((c, d, days, round(_match_score(d, days), 2)))
 
     scored.sort(key=lambda x: x[3], reverse=True)
     scored = scored[:MATCH_TOP_N]
@@ -361,6 +397,7 @@ def potential_matches(
         )
         if existing:
             if existing.status == MatchStatus.SUGGESTED:
+                existing.score = score  # rows saved before scores used rounded positions
                 out.append(existing)
             # confirmed/rejected pairs are hidden from candidate list
             continue

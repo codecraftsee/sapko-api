@@ -4,7 +4,7 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.user import User, UserRole
-from app.services.auth import decode_token
+from app.services.auth import decode_access_token
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
@@ -21,7 +21,7 @@ def get_current_user(
     if not token:
         raise credentials_exception
 
-    payload = decode_token(token)
+    payload = decode_access_token(token)
     if payload is None:
         raise credentials_exception
 
@@ -44,7 +44,7 @@ def get_current_user_optional(
 ) -> Optional[User]:
     if not token:
         return None
-    payload = decode_token(token)
+    payload = decode_access_token(token)
     if payload is None:
         return None
     user_id = payload.get("sub")
