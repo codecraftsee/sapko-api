@@ -1,5 +1,6 @@
 from typing import Annotated, List
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.user import User
@@ -7,7 +8,7 @@ from app.models.pet import Pet
 from app.models.photo import PetPhoto
 from app.schemas.pet import PetCreate, PetUpdate, PetResponse, PetPhotoResponse
 from app.dependencies import get_current_user
-from app.services.storage import save_upload
+from app.services.storage import save_upload, delete_stored, ensure_photo_capacity, reorder_photos
 
 router = APIRouter(prefix="/api/pets", tags=["pets"])
 
@@ -19,6 +20,19 @@ def _get_owned_pet(pet_id: str, user: User, db: Session) -> Pet:
     if pet.owner_id != user.id and user.role.value != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Nije dozvoljeno")
     return pet
+
+
+def _photo_count(pet_id: str, db: Session) -> int:
+    return db.query(PetPhoto).filter(PetPhoto.pet_id == pet_id).count()
+
+
+def _ordered_photos(pet_id: str, db: Session) -> List[PetPhoto]:
+    return (
+        db.query(PetPhoto)
+        .filter(PetPhoto.pet_id == pet_id)
+        .order_by(PetPhoto.sort_order, PetPhoto.created_at)
+        .all()
+    )
 
 
 @router.get("", response_model=List[PetResponse])
@@ -72,8 +86,10 @@ def delete_pet(
     db: Annotated[Session, Depends(get_db)],
 ):
     pet = _get_owned_pet(pet_id, current_user, db)
+    urls = [p.url for p in pet.photos]
     db.delete(pet)
     db.commit()
+    delete_stored(urls)
 
 
 @router.post("/{pet_id}/photos", response_model=PetPhotoResponse, status_code=status.HTTP_201_CREATED)
@@ -84,11 +100,21 @@ async def upload_pet_photo(
     db: Session = Depends(get_db),
 ):
     pet = _get_owned_pet(pet_id, current_user, db)
+    ensure_photo_capacity(_photo_count(pet.id, db))  # fail fast, before processing the image
     url = await save_upload(file, subdir=f"pets/{pet.id}")
-    next_order = db.query(PetPhoto).filter(PetPhoto.pet_id == pet.id).count()
-    photo = PetPhoto(pet_id=pet.id, url=url, sort_order=next_order)
-    db.add(photo)
-    db.commit()
+    try:
+        # Other uploads to this pet may have landed during the await: lock the pet row
+        # (serializes uploads per pet on Postgres; SQLite ignores it) and check again.
+        db.query(Pet).filter(Pet.id == pet.id).with_for_update().one()
+        ensure_photo_capacity(_photo_count(pet.id, db))
+        last = db.query(func.max(PetPhoto.sort_order)).filter(PetPhoto.pet_id == pet.id).scalar()
+        photo = PetPhoto(pet_id=pet.id, url=url, sort_order=0 if last is None else last + 1)
+        db.add(photo)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        delete_stored([url])
+        raise
     db.refresh(photo)
     return photo
 
@@ -104,5 +130,26 @@ def delete_pet_photo(
     photo = db.query(PetPhoto).filter(PetPhoto.id == photo_id, PetPhoto.pet_id == pet_id).first()
     if not photo:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografija nije pronađena")
+    url = photo.url
     db.delete(photo)
+    db.flush()
+    reorder_photos(_ordered_photos(pet_id, db))
     db.commit()
+    delete_stored([url])
+
+
+@router.post("/{pet_id}/photos/{photo_id}/cover", response_model=List[PetPhotoResponse])
+def set_pet_cover_photo(
+    pet_id: str,
+    photo_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    _get_owned_pet(pet_id, current_user, db)
+    photos = _ordered_photos(pet_id, db)
+    cover = next((p for p in photos if p.id == photo_id), None)
+    if cover is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografija nije pronađena")
+    ordered = reorder_photos(photos, first=cover)
+    db.commit()
+    return ordered

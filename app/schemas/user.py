@@ -29,8 +29,12 @@ class UserPublic(BaseModel):
     id: str
     full_name: Optional[str] = None
     phone: Optional[str] = None
-    email: EmailStr
+    # Null for anonymous viewers of public listings (see without_contact).
+    email: Optional[EmailStr] = None
     city: Optional[str] = None
 
     class Config:
         from_attributes = True
+
+    def without_contact(self) -> "UserPublic":
+        return self.model_copy(update={"phone": None, "email": None})

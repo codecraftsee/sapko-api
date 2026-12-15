@@ -35,3 +35,15 @@ def decode_token(token: str) -> Optional[dict]:
         return jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
     except JWTError:
         return None
+
+
+def decode_access_token(token: str) -> Optional[dict]:
+    """Like decode_token, but a refresh token (long-lived) is not accepted as a Bearer token.
+
+    Access tokens carry no `type` claim, so check for the refresh marker rather than
+    requiring a new one: access tokens issued before this change keep working.
+    """
+    payload = decode_token(token)
+    if payload is None or payload.get("type") == "refresh":
+        return None
+    return payload
