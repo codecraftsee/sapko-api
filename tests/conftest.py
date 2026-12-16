@@ -9,6 +9,9 @@ os.environ.setdefault("SECRET_KEY", "test-secret")
 # Never let tests upload to the real bucket or into the repo (.env may configure both).
 os.environ["SUPABASE_URL"] = ""
 os.environ["SUPABASE_KEY"] = ""
+# Never send real email: every registration in the tests would go out through Resend
+# (to made-up @test.rs addresses that bounce) and use up the daily sending quota.
+os.environ["RESEND_API_KEY"] = ""
 _upload_root = tempfile.mkdtemp(prefix="sapko-test-uploads-")
 os.environ["UPLOAD_DIR"] = _upload_root
 atexit.register(shutil.rmtree, _upload_root, ignore_errors=True)

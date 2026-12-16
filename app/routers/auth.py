@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -15,6 +16,7 @@ from app.services.email import generate_verification_token, send_verification_em
 from app.dependencies import get_current_user
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -38,7 +40,12 @@ def register(request: RegisterRequest, db: Annotated[Session, Depends(get_db)]):
     user.email_verification_token = token
     user.email_verification_expires_at = expires_at
     db.commit()
-    send_verification_email(to=user.email, token=token)
+    # The account exists at this point: a failed send (quota, outage) must not turn the
+    # registration into an error, or a retry would only get "Email već postoji".
+    try:
+        send_verification_email(to=user.email, token=token)
+    except Exception:
+        logger.exception("Could not send the verification email to user %s", user.id)
 
     access_token = create_access_token(data={"sub": str(user.id), "role": user.role.value})
     refresh_token = create_refresh_token(data={"sub": str(user.id)})

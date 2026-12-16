@@ -31,7 +31,7 @@ def generate_verification_token() -> tuple[str, datetime]:
 
 
 def send_verification_email(to: str, token: str) -> None:
-    link = f"{settings.frontend_url}/verify-email?token={token}"
+    link = f"{settings.frontend_url}/potvrda-emaila?token={token}"
     subject = "Potvrdite vašu email adresu — Šapko"
     body = (
         f"Zdravo,\n\n"
