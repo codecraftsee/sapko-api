@@ -1,0 +1,9 @@
+#!/bin/sh
+# Installed on the server as /usr/local/bin/sapko-deploy: the only command the GitHub
+# Actions deploy key may run (forced command in root's authorized_keys).
+# It runs deploy/deploy.sh as it is on origin/main, read whole before it starts.
+set -eu
+cd /opt/sapko-api
+git fetch -q origin main
+script=$(git show origin/main:deploy/deploy.sh)
+exec bash -c "$script" sapko-deploy

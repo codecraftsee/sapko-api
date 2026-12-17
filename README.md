@@ -44,9 +44,25 @@ One server runs `docker-compose.prod.yml`: the API, Postgres, and Caddy, which g
 
 3. Check `https://api.sapko.rs/health`, then log in as the seeded admin and **change its password at once**: the default is public in this README.
 
-To update: `git pull && docker compose -f docker-compose.prod.yml up -d --build`.
-
 Tables are created on startup (`create_all`), which adds new tables but does not alter existing ones. A change to an existing column needs a manual migration.
+
+### Deploys
+
+Merging into `main` deploys automatically. The GitHub Actions workflow `.github/workflows/ci.yml` runs the tests on every pull request and push. After a push to `main` it also SSHes into the server and runs `deploy/deploy.sh`, which:
+
+1. pulls `main` and rebuilds the API container;
+2. waits up to 3 minutes for the container to be healthy;
+3. rolls back to the previous version if it doesn't get healthy.
+
+It refuses to deploy, and changes nothing, in three cases: `app/models` changed (apply the schema change by hand first), the server checkout has local changes, or another deploy is running. To deploy again without a new commit, run the workflow by hand ("Run workflow" on the Actions tab).
+
+The deploy key can run only `/usr/local/bin/sapko-deploy` (a copy of `deploy/sapko-deploy`); it has no shell. Repository secrets:
+
+- `DEPLOY_SSH_KEY`: the private key.
+- `DEPLOY_HOST`: the server.
+- `DEPLOY_KNOWN_HOSTS`: the server's pinned SSH host key.
+
+A manual deploy on the server does the same: `/usr/local/bin/sapko-deploy`.
 
 ## Features (MVP)
 
