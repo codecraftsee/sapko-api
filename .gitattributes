@@ -1,0 +1,2 @@
+deploy/deploy.sh text eol=lf
+deploy/sapko-deploy text eol=lf

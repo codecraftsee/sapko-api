@@ -1,0 +1,60 @@
+#!/bin/bash
+# Installed on the server as /usr/local/bin/sapko-deploy (root:root, 0755). It is the only
+# command the GitHub Actions deploy key may run (forced command in root's authorized_keys).
+#
+#   sapko-deploy                          deploy the newest main (run on the server)
+#   sapko-deploy <sha>                    deploy that commit of main (what CI sends)
+#   sapko-deploy <sha> --schema-applied   on the server only: deploy although app/models
+#                                         changed, once the schema change is applied by hand
+#
+# Over SSH the arguments come from SSH_ORIGINAL_COMMAND, and only a commit SHA is accepted.
+# The deploy itself (deploy/deploy.sh of the commit being deployed) runs as the systemd unit
+# `sapko-deploy`: it finishes, or rolls back, even if the SSH session drops, and the unit
+# name lets only one deploy run at a time. Its output is followed here and in
+# `journalctl -u sapko-deploy`.
+set -euo pipefail
+
+APP_DIR=/opt/sapko-api
+UNIT=sapko-deploy
+
+fail() {
+  echo "Deploy refused: $*" >&2
+  exit 1
+}
+
+if [ -n "${SSH_ORIGINAL_COMMAND+set}" ]; then
+  read -r -a args <<<"$SSH_ORIGINAL_COMMAND"
+  [ "${#args[@]}" -le 1 ] || fail "over SSH only a commit SHA is accepted."
+else
+  args=("$@")
+fi
+sha=${args[0]:-}
+schema_applied=${args[1]:-}
+[ -z "$sha" ] || [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "'$sha' is not a full commit SHA."
+[ -z "$schema_applied" ] || [ "$schema_applied" = --schema-applied ] || fail "unknown option '$schema_applied'."
+[ "${#args[@]}" -le 2 ] || fail "too many arguments."
+
+cd "$APP_DIR"
+exec 9>/run/lock/sapko-deploy.lock
+flock -n 9 || fail "another deploy is starting."
+systemctl is-active --quiet "$UNIT" && fail "another deploy is running."
+
+git fetch -q origin main
+target=${sha:-$(git rev-parse origin/main)}
+git cat-file -e "$target^{commit}" 2>/dev/null || fail "commit $target is unknown."
+git merge-base --is-ancestor "$target" origin/main || fail "commit $target is not on main."
+if [ "$target" != "$(git rev-parse HEAD)" ] && git merge-base --is-ancestor "$target" HEAD; then
+  echo "Production already runs a newer commit ($(git log -1 --format='%h %s')). Nothing to do."
+  exit 0
+fi
+
+script=$(git show "$target:deploy/deploy.sh")
+since=$(date +%s)
+journalctl -f -o cat -u "$UNIT" --since "@$since" &
+follower=$!
+status=0
+systemd-run --quiet --wait --collect --unit="$UNIT" --working-directory="$APP_DIR" \
+  bash -c "$script" deploy.sh "$target" "$schema_applied" || status=$?
+sleep 1
+kill "$follower" 2>/dev/null || true
+exit "$status"
