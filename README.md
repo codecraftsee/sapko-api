@@ -48,21 +48,25 @@ Tables are created on startup (`create_all`), which adds new tables but does not
 
 ### Deploys
 
-Merging into `main` deploys automatically. The GitHub Actions workflow `.github/workflows/ci.yml` runs the tests on every pull request and push. After a push to `main` it also SSHes into the server and runs `deploy/deploy.sh`, which:
+Merging into `main` deploys automatically. The GitHub Actions workflow `.github/workflows/ci.yml` runs the tests on every pull request and push. After a push to `main` it also deploys the commit it just tested: it SSHes into the server, which runs `/usr/local/bin/sapko-deploy <commit>`.
 
-1. pulls `main` and rebuilds the API container;
-2. waits up to 3 minutes for the container to be healthy;
-3. rolls back to the previous version if it doesn't get healthy.
+The wrapper (`deploy/sapko-deploy`) checks that the commit is on `main`. If a newer commit is already live, it does nothing. Otherwise it runs that commit's `deploy/deploy.sh` as the systemd unit `sapko-deploy`, so the deploy finishes, or rolls back, even if the SSH connection drops. Its output is in `journalctl -u sapko-deploy`. `deploy.sh`:
 
-It refuses to deploy, and changes nothing, in three cases: `app/models` changed (apply the schema change by hand first), the server checkout has local changes, or another deploy is running. To deploy again without a new commit, run the workflow by hand ("Run workflow" on the Actions tab).
+1. checks out the commit and rebuilds the API. If `docker-compose.prod.yml` changed, it rebuilds every service whose config changed; if `deploy/Caddyfile` changed, it recreates Caddy;
+2. waits up to 3 minutes for the API to be healthy;
+3. **rolls back** to the previous commit if any of that fails (build, start or health), and the run fails on GitHub.
 
-The deploy key can run only `/usr/local/bin/sapko-deploy` (a copy of `deploy/sapko-deploy`); it has no shell. Repository secrets:
+It refuses to deploy, and changes nothing, in three cases:
 
-- `DEPLOY_SSH_KEY`: the private key.
-- `DEPLOY_HOST`: the server.
-- `DEPLOY_KNOWN_HOSTS`: the server's pinned SSH host key.
+- An existing file in `app/models` changed. New model files (new tables) are fine. Apply the schema change by hand, then run `sapko-deploy <commit> --schema-applied` on the server.
+- The server checkout has local changes.
+- Another deploy is running.
 
-A manual deploy on the server does the same: `/usr/local/bin/sapko-deploy`.
+To deploy again without a new commit, use "Run workflow" on the Actions tab. To deploy by hand on the server, run `sapko-deploy`, which deploys the newest `main`.
+
+**Access.** The deploy key can run only `sapko-deploy`. It gets no shell and no forwarding, and over SSH it can pass nothing but a commit SHA. The secrets `DEPLOY_SSH_KEY`, `DEPLOY_HOST` and `DEPLOY_KNOWN_HOSTS` (the server's pinned host key) belong to the GitHub environment `production`, which only `main` may use, so pull request runs never get them.
+
+**Trust.** The deploy runs as root, and so does code from `main`, through the Docker build. Anyone who can merge into `main` can therefore run code on the server, so protect `main` (required reviews). To revoke the key, delete its `github-actions-deploy@sapko-api` line from root's `~/.ssh/authorized_keys`.
 
 ## Features (MVP)
 

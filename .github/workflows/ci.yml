@@ -1,7 +1,8 @@
 name: Test and deploy
 
-# Tests run on every pull request and push. A push to main (a merged PR) also deploys to
-# production, after the tests pass. Pull requests never get the deploy secrets.
+# Tests run on every pull request and push. A push to main (a merged PR) also deploys the
+# tested commit to production. The deploy secrets belong to the `production` environment,
+# which only main may use, so pull request runs never get them.
 on:
   push:
     branches: [main]
@@ -14,9 +15,10 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: pip
@@ -27,6 +29,7 @@ jobs:
     needs: test
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment:
       name: production
       url: https://api.sapko.rs
@@ -34,8 +37,10 @@ jobs:
       group: deploy-production
       cancel-in-progress: false
     steps:
-      - name: Deploy on the server
-        # The key may only run /usr/local/bin/sapko-deploy (see deploy/deploy.sh).
+      - name: Deploy the tested commit
+        # The key may only run /usr/local/bin/sapko-deploy, which deploys exactly this
+        # commit (or does nothing if a newer one is already live). The deploy runs as a
+        # systemd unit on the server, so it finishes or rolls back even if this job stops.
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
@@ -46,7 +51,8 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            -o BatchMode=yes -o ConnectTimeout=20 "root@$DEPLOY_HOST"
+            -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+            "root@$DEPLOY_HOST" "$GITHUB_SHA"
 
       - name: Check the live API
         run: curl -fsS --retry 5 --retry-delay 5 --retry-all-errors https://api.sapko.rs/health
