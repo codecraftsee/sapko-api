@@ -44,9 +44,29 @@ One server runs `docker-compose.prod.yml`: the API, Postgres, and Caddy, which g
 
 3. Check `https://api.sapko.rs/health`, then log in as the seeded admin and **change its password at once**: the default is public in this README.
 
-To update: `git pull && docker compose -f docker-compose.prod.yml up -d --build`.
-
 Tables are created on startup (`create_all`), which adds new tables but does not alter existing ones. A change to an existing column needs a manual migration.
+
+### Deploys
+
+Merging into `main` deploys automatically. The GitHub Actions workflow `.github/workflows/ci.yml` runs the tests on every pull request and push. After a push to `main` it also deploys the commit it just tested: it SSHes into the server, which runs `/usr/local/bin/sapko-deploy <commit>`.
+
+The wrapper (`deploy/sapko-deploy`) checks that the commit is on `main`. If a newer commit is already live, it does nothing. Otherwise it runs that commit's `deploy/deploy.sh` as the systemd unit `sapko-deploy`, so the deploy finishes, or rolls back, even if the SSH connection drops. Its output is in `journalctl -u sapko-deploy`. `deploy.sh`:
+
+1. checks out the commit and rebuilds the API. If `docker-compose.prod.yml` changed, it rebuilds every service whose config changed; if `deploy/Caddyfile` changed, it recreates Caddy;
+2. waits up to 3 minutes for the API to be healthy;
+3. **rolls back** to the previous commit if any of that fails (build, start or health), and the run fails on GitHub.
+
+It refuses to deploy, and changes nothing, in three cases:
+
+- An existing file in `app/models` changed. New model files (new tables) are fine. Apply the schema change by hand, then run `sapko-deploy <commit> --schema-applied` on the server.
+- The server checkout has local changes.
+- Another deploy is running.
+
+To deploy again without a new commit, use "Run workflow" on the Actions tab. To deploy by hand on the server, run `sapko-deploy`, which deploys the newest `main`.
+
+**Access.** The deploy key can run only `sapko-deploy`. It gets no shell and no forwarding, and over SSH it can pass nothing but a commit SHA. The secrets `DEPLOY_SSH_KEY`, `DEPLOY_HOST` and `DEPLOY_KNOWN_HOSTS` (the server's pinned host key) belong to the GitHub environment `production`, which only `main` may use, so pull request runs never get them.
+
+**Trust.** The deploy runs as root, and so does code from `main`, through the Docker build. Anyone who can merge into `main` can therefore run code on the server, so protect `main` (required reviews). To revoke the key, delete its `github-actions-deploy@sapko-api` line from root's `~/.ssh/authorized_keys`.
 
 ## Features (MVP)
 
