@@ -4,14 +4,22 @@
 # Run only by /usr/local/bin/sapko-deploy (deploy/sapko-deploy), which has already checked
 # the commit, takes this script from that commit and runs it as the systemd unit
 # `sapko-deploy`. Arguments: <commit sha> [--schema-applied].
+#
+# The wrapper passes this script to systemd-run as an argument, and systemd replaces every
+# brace-form variable in it with its own (empty) environment value before bash sees it. So this
+# script must never write a dollar sign followed by a brace; tests/test_deploy_script.py checks.
 set -euo pipefail
 
 APP_DIR=/opt/sapko-api
-COMPOSE=(docker compose -f docker-compose.prod.yml)
 HEALTH_WAIT_S=180
 
+compose() {
+  docker compose -f docker-compose.prod.yml "$@"
+}
+
 main() {
-  local target=$1 schema_applied=${2:-}
+  local target=$1 schema_applied=
+  if [ $# -ge 2 ]; then schema_applied=$2; fi
   cd "$APP_DIR"
 
   if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -42,7 +50,7 @@ main() {
     return 0
   fi
 
-  "${COMPOSE[@]}" logs --tail 50 api || true
+  compose logs --tail 50 api || true
   echo "The new version failed. Rolling back to $(git log -1 --format='%h %s' "$old")."
   git reset -q --hard "$old"
   if apply "$target" "$old"; then
@@ -55,13 +63,13 @@ main() {
 apply() {
   local from=$1 to=$2
   if changed "$from" "$to" docker-compose.prod.yml; then
-    "${COMPOSE[@]}" up -d --build || return 1  # recreates every service whose config changed
+    compose up -d --build || return 1  # recreates every service whose config changed
   else
-    "${COMPOSE[@]}" up -d --build api || return 1
+    compose up -d --build api || return 1
   fi
   # Caddy mounts the Caddyfile as a single file: it only sees a new one after a recreate.
   if changed "$from" "$to" deploy/Caddyfile; then
-    "${COMPOSE[@]}" up -d --force-recreate caddy || return 1
+    compose up -d --force-recreate caddy || return 1
   fi
   wait_healthy
 }
@@ -73,13 +81,13 @@ changed() {
 wait_healthy() {
   local id status=missing waited=0
   while [ "$waited" -lt "$HEALTH_WAIT_S" ]; do
-    id=$("${COMPOSE[@]}" ps -q api)
+    id=$(compose ps -q api)
     status=$(docker inspect -f '{{.State.Health.Status}}' "$id" 2>/dev/null || echo missing)
     [ "$status" = healthy ] && return 0
     sleep 5
     waited=$((waited + 5))
   done
-  echo "API health after ${HEALTH_WAIT_S}s: $status"
+  echo "API health after $HEALTH_WAIT_S s: $status"
   return 1
 }
 
