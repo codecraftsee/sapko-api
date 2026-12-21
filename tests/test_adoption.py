@@ -21,7 +21,7 @@ def test_create_adoption_flow(client, auth_headers):
     ids = [l["id"] for l in r3.json()]
     assert listing_id in ids
 
-    r4 = client.get(f"/api/adoption?species=cat")
+    r4 = client.get("/api/adoption?species=cat")
     assert r4.status_code == 200
     assert listing_id not in [l["id"] for l in r4.json()]
 

@@ -58,5 +58,11 @@ venv/Scripts/uvicorn.exe app.main:app --reload --port 8001
 - Email: `admin@sapko.rs`
 - Password: `ChangeMe123!` (seeded on first startup)
 
+## Workflow skills (`.claude/skills/`)
+- `verify` — CI checks on a clean checkout: ruff on changed files, tests on SQLite and on Postgres 16 (Docker)
+- `review` — bugs, quality, and performance plus privacy passes; fixes our own branch, drafts comments for others'
+- `schema-change` — any change in `app/models`: compatible SQL, `schema-check.sh`, backup, `sapko-deploy <sha> --schema-applied`
+- `pr` — review, verify, commit, push and open a PR to `main`; never merge (merging deploys)
+
 ## Known Issues
 - **passlib + bcrypt 5.x incompatibility**: pin `bcrypt<4.1` in requirements.txt
