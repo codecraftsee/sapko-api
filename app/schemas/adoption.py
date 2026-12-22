@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from datetime import datetime
+from app.schemas.types import UtcDateTime
 from typing import Optional
 from app.models.adoption import AdoptionStatus
 from app.schemas.pet import PetResponse
@@ -21,7 +21,7 @@ class AdoptionListingResponse(BaseModel):
     pet_id: str
     city: str
     status: AdoptionStatus
-    created_at: datetime
+    created_at: UtcDateTime
     pet: Optional[PetResponse] = None
     owner: Optional[UserPublic] = None
 

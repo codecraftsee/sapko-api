@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from datetime import datetime
+from app.schemas.types import UtcDateTime
 from typing import Optional, List
 from app.models.pet import Species, Sex, Size
 
@@ -45,7 +45,7 @@ class PetUpdate(BaseModel):
 class PetResponse(PetBase):
     id: str
     owner_id: str
-    created_at: datetime
+    created_at: UtcDateTime
     photos: List[PetPhotoResponse] = []
 
     class Config:

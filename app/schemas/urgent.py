@@ -1,5 +1,6 @@
 from pydantic import BaseModel
 from datetime import datetime
+from app.schemas.types import UtcDateTime
 from typing import Optional, List, Any
 from app.models.urgent import UrgentType, UrgentStatus
 from app.models.pet import Species
@@ -50,11 +51,11 @@ class UrgentRequestResponse(BaseModel):
     city: str
     lat: Optional[float] = None
     lng: Optional[float] = None
-    deadline: Optional[datetime] = None
+    deadline: Optional[UtcDateTime] = None
     status: UrgentStatus
     contact_phone: Optional[str] = None
     extra_data: Optional[dict[str, Any]] = None
-    created_at: datetime
+    created_at: UtcDateTime
     photos: List[UrgentRequestPhotoResponse] = []
     author: Optional[UserPublic] = None
 
