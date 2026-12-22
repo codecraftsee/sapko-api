@@ -54,9 +54,10 @@ venv/Scripts/uvicorn.exe app.main:app --reload --port 8001
 - Cats: must match exactly (A, B); AB recipients can accept A or B
 - Donors with `UNKNOWN` blood group are always included — vets can test on demand
 
-## Default Admin
-- Email: `admin@sapko.rs`
-- Password: `ChangeMe123!` (seeded on first startup)
+## Admin account
+- No password lives in the code. On startup the API creates the user in `ADMIN_EMAIL` / `ADMIN_PASSWORD` (12+ characters) if it doesn't exist; it never changes an existing user
+- Change a password on the server: `python -m app.scripts.set_password <email>` (inside the API container in production)
+- The API refuses to start on Postgres with an empty or default `SECRET_KEY`
 
 ## Workflow skills (`.claude/skills/`)
 - `verify` — CI checks on a clean checkout: ruff on changed files, tests on SQLite and on Postgres 16 (Docker)

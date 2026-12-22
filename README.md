@@ -26,7 +26,7 @@ venv/Scripts/uvicorn.exe app.main:app --reload --port 8001 2>&1 &
 
 Open http://localhost:8001/docs
 
-Default admin: `admin@sapko.rs` / `ChangeMe123!`
+To get an admin account, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` (12+ characters) in `.env` before the first start: the API creates that user if it doesn't exist. Without them, no admin is created.
 
 ## Production (Hetzner)
 
@@ -42,7 +42,13 @@ One server runs `docker-compose.prod.yml`: the API, Postgres, and Caddy, which g
    docker compose -f docker-compose.prod.yml up -d --build
    ```
 
-3. Check `https://api.sapko.rs/health`, then log in as the seeded admin and **change its password at once**: the default is public in this README.
+3. Check `https://api.sapko.rs/health`. The API refuses to start if `SECRET_KEY` is empty or the default.
+
+To change any user's password on the server (it asks twice and shows nothing):
+
+```bash
+docker compose -f docker-compose.prod.yml exec api python -m app.scripts.set_password admin@sapko.rs
+```
 
 Tables are created on startup (`create_all`), which adds new tables but does not alter existing ones. A change to an existing column needs a manual migration.
 
