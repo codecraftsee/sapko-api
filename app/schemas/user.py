@@ -1,5 +1,5 @@
 from pydantic import BaseModel, EmailStr
-from datetime import datetime
+from app.schemas.types import UtcDateTime
 from typing import Optional
 from app.models.user import UserRole
 
@@ -13,7 +13,7 @@ class UserResponse(BaseModel):
     role: UserRole
     is_active: bool
     is_verified: bool
-    created_at: datetime
+    created_at: UtcDateTime
 
     class Config:
         from_attributes = True

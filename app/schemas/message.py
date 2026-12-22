@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from datetime import datetime
+from app.schemas.types import UtcDateTime
 from typing import Optional
 
 
@@ -20,7 +20,7 @@ class MessageResponse(BaseModel):
     related_listing_id: Optional[str] = None
     related_request_id: Optional[str] = None
     read: bool
-    created_at: datetime
+    created_at: UtcDateTime
 
     class Config:
         from_attributes = True

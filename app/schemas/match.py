@@ -1,4 +1,4 @@
-from datetime import datetime
+from app.schemas.types import UtcDateTime
 from typing import Optional
 from pydantic import BaseModel
 from app.models.match import MatchStatus
@@ -11,9 +11,9 @@ class MatchSuggestionResponse(BaseModel):
     found_id: str
     score: float
     status: MatchStatus
-    suggested_at: datetime
+    suggested_at: UtcDateTime
     confirmed_by_user_id: Optional[str] = None
-    confirmed_at: Optional[datetime] = None
+    confirmed_at: Optional[UtcDateTime] = None
     # The "other side" of the pair from the caller's perspective.
     other: Optional[UrgentRequestResponse] = None
 

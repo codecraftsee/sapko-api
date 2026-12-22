@@ -1,5 +1,6 @@
 from pydantic import BaseModel
-from datetime import datetime, date
+from datetime import date
+from app.schemas.types import UtcDateTime
 from typing import Optional
 from app.models.donor import BloodGroup
 from app.schemas.pet import PetResponse
@@ -27,7 +28,7 @@ class DonorRegistrationResponse(BaseModel):
     last_donation_date: Optional[date] = None
     consent: bool
     active: bool
-    created_at: datetime
+    created_at: UtcDateTime
     pet: Optional[PetResponse] = None
     owner: Optional[UserPublic] = None
 
