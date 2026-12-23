@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     supabase_key: str = ""
     supabase_bucket: str = "sapko"
 
+    # Creates this admin on startup when no user has the email yet. Both empty: no admin is created.
+    # An existing user is never changed: use `python -m app.scripts.set_password` for that.
+    admin_email: str = ""
+    admin_password: str = ""
+
     class Config:
         env_file = ".env"
         case_sensitive = False
