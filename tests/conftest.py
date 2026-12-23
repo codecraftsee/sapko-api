@@ -45,6 +45,7 @@ def client():
 @pytest.fixture
 def auth_headers(client):
     client.post("/api/auth/register", json={
+        "accept_privacy": True,
         "email": "alice@test.rs",
         "password": "Test12345!",
         "full_name": "Alice",

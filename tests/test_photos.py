@@ -7,6 +7,7 @@ from PIL import ExifTags, Image
 
 def _register(client, email: str) -> dict:
     client.post("/api/auth/register", json={
+        "accept_privacy": True,
         "email": email, "password": "Test12345!", "full_name": "Test", "city": "Beograd",
     })
     resp = client.post(

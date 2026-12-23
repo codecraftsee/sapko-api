@@ -3,6 +3,7 @@ import pytest
 
 def test_register_and_login(client):
     r = client.post("/api/auth/register", json={
+        "accept_privacy": True,
         "email": "bob@test.rs",
         "password": "Test12345!",
         "full_name": "Bob",
@@ -37,7 +38,7 @@ def _capture_email(monkeypatch, fail: bool = False) -> list[str]:
 
 def _register_capturing_email(client, monkeypatch, fail: bool = False) -> tuple[dict, list[str]]:
     bodies = _capture_email(monkeypatch, fail)
-    r = client.post("/api/auth/register", json={"email": "dana@test.rs", "password": "Test12345!"})
+    r = client.post("/api/auth/register", json={"accept_privacy": True, "email": "dana@test.rs", "password": "Test12345!"})
     assert r.status_code == 201, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}, bodies
 
@@ -179,7 +180,7 @@ def test_parallel_registration_with_same_email_is_a_conflict(client, monkeypatch
         return real_generate()
 
     monkeypatch.setattr(auth, "generate_verification_token", generate_while_a_twin_registers)
-    r = client.post("/api/auth/register", json={"email": "dana@test.rs", "password": "Test12345!"})
+    r = client.post("/api/auth/register", json={"accept_privacy": True, "email": "dana@test.rs", "password": "Test12345!"})
     assert r.status_code == 409
     assert r.json()["detail"] == "Email već postoji"
 
@@ -229,6 +230,7 @@ def test_me(client, auth_headers):
 
 def test_login_wrong_password(client):
     client.post("/api/auth/register", json={
+        "accept_privacy": True,
         "email": "c@test.rs", "password": "Test12345!",
     })
     r = client.post("/api/auth/login", data={"username": "c@test.rs", "password": "wrong"})
