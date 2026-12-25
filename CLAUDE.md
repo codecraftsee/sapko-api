@@ -25,9 +25,9 @@ venv/Scripts/uvicorn.exe app.main:app --reload --port 8001
 
 ## API Surface
 
-- `POST /api/auth/register` — self-register (role `user`)
+- `POST /api/auth/register` — self-register (role `user`); requires `accept_privacy: true`
 - `POST /api/auth/login` · `POST /api/auth/refresh` · `PUT /api/auth/change-password` · `GET /api/auth/me`
-- `GET|PUT /api/users/me`
+- `GET|PUT /api/users/me`, `DELETE /api/users/me` (body `{password}`: deletes the account and all its data)
 - `GET|POST /api/pets`, `GET|PUT|DELETE /api/pets/{id}`, `POST /api/pets/{id}/photos`, `DELETE /api/pets/{id}/photos/{photo_id}`, `POST /api/pets/{id}/photos/{photo_id}/cover`
 - `GET|POST /api/adoption`, `GET /api/adoption/mine`, `GET|PUT|DELETE /api/adoption/{id}`
 - `GET|POST /api/donors`, `GET /api/donors/mine`, `PUT|DELETE /api/donors/{id}`
@@ -44,10 +44,13 @@ venv/Scripts/uvicorn.exe app.main:app --reload --port 8001
 - `app/services/storage.py` — image upload (JPEG/PNG/WebP in, max 8MB) → re-encoded WebP ≤1600px, metadata stripped; max 6 photos per pet/urgent request
 - `app/services/email.py` — SMTP sender (stubs to log if unconfigured)
 - `app/services/matching.py` — blood-donor matching + notification
+- `app/services/accounts.py` — account deletion: deletes every row that belongs to the user explicitly (SQLite ignores ON DELETE CASCADE)
 
 ## Public Data Privacy
 - Public GETs (adoption list/detail, urgent list/detail, potential-matches `other`) null out `owner`/`author` `phone`+`email` and urgent `contact_phone` for anonymous callers (`get_current_user_optional`)
 - Urgent `lat`/`lng` are rounded to 3 decimals in public GETs; the DB and matching use exact values. Own-data responses (create/update/`mine`) are exact
+- The frontend's privacy policy page (`/privatnost` in `../sapko`) describes what we store, who sees it and which services process it. Update it when that changes: a new kind of personal data, a new public field, a new outside service
+- A new table holding user data must also be deleted in `app/services/accounts.py`; `tests/test_account.py` checks nothing is left
 
 ## Blood Matching Rules
 - Dogs: DEA 1.1- is universal donor; DEA 1.1+ recipient accepts + and -

@@ -3,6 +3,7 @@ import pytest
 
 def _register(client, email: str) -> dict:
     client.post("/api/auth/register", json={
+        "accept_privacy": True,
         "email": email,
         "password": "Test12345!",
         "full_name": email.split("@")[0],
