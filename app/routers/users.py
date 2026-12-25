@@ -2,7 +2,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.auth import DeleteAccountRequest
 from app.schemas.user import UserResponse, UserUpdate
 from app.dependencies import get_current_user
@@ -40,6 +40,9 @@ def delete_my_account(
     """Delete the account and all its data at once. Asks for the password again."""
     if not verify_password(request.password, current_user.password_hash):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Lozinka nije tačna")
+    # Deleting the only admin would leave the site without one until the next restart.
+    if current_user.role == UserRole.ADMIN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administratorski nalog ne može da se obriše")
     urls = delete_account(db, current_user)
     db.commit()
     delete_stored(urls)

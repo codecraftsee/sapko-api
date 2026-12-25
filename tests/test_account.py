@@ -6,8 +6,10 @@ from sqlalchemy.orm import Session
 
 from app.database import engine
 from app.models import (
-    AdoptionListing, DonorRegistration, MatchSuggestion, Pet, PetPhoto, UrgentRequest, UrgentRequestPhoto, User,
+    AdoptionListing, DonorRegistration, MatchSuggestion, Message, Pet, PetPhoto, UrgentRequest, UrgentRequestPhoto,
+    User,
 )
+from app.models.user import UserRole
 
 PASSWORD = "Test12345!"
 
@@ -94,3 +96,37 @@ def test_delete_account_removes_everything_of_the_user_only(client, upload_dir):
         assert [r.id for r in db.query(UrgentRequest)] == [found]
     for url in (pet_photo, request_photo):
         assert not (upload_dir / url.removeprefix("/uploads/")).exists()
+
+
+def test_delete_account_removes_messages_and_unlinks_others(client):
+    alice = _register(client, "alice@test.rs")
+    bob = _register(client, "bob@test.rs")
+    carol = _register(client, "carol@test.rs")
+    ids = {name: client.get("/api/users/me", headers=h).json()["id"] for name, h in
+           (("alice", alice), ("bob", bob), ("carol", carol))}
+    pet = client.post("/api/pets", headers=alice, json={"species": "dog", "name": "Reks"}).json()["id"]
+    listing = client.post("/api/adoption", headers=alice, json={"pet_id": pet, "city": "Beograd"}).json()["id"]
+
+    def send(headers, to: str, **extra) -> None:
+        r = client.post("/api/messages", headers=headers, json={"to_user_id": ids[to], "body": "Zdravo", **extra})
+        assert r.status_code == 201, r.text
+
+    send(alice, "bob")
+    send(bob, "alice")
+    send(bob, "carol", related_listing_id=listing)  # about Alice's listing, between two other people
+
+    assert client.request("DELETE", "/api/users/me", headers=alice, json={"password": PASSWORD}).status_code == 204
+
+    with Session(engine) as db:
+        left = db.query(Message).all()
+        assert [(m.from_user_id, m.to_user_id, m.related_listing_id) for m in left] == [(ids["bob"], ids["carol"], None)]
+
+
+def test_admin_account_cannot_be_deleted(client):
+    headers = _register(client, "admin@test.rs")
+    with Session(engine) as db:
+        db.query(User).filter(User.email == "admin@test.rs").update({User.role: UserRole.ADMIN})
+        db.commit()
+    r = client.request("DELETE", "/api/users/me", headers=headers, json={"password": PASSWORD})
+    assert r.status_code == 403
+    assert client.get("/api/users/me", headers=headers).status_code == 200
